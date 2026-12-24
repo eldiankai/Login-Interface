@@ -119,9 +119,9 @@ export function createAuthRouter(pool) {
           await recordAudit(pool, req, 'login_blocked_suspended', { targetUserId: userId });
           return res.status(403).send('This account is suspended.');
         }
-        await recordAudit(pool, req, 'login_success', { targetUserId: userId, details: { provider: provider.name } });
         await regenerateSession(req);
         req.session.userId = userId;
+        await recordAudit(pool, req, 'login_success', { targetUserId: userId, details: { provider: provider.name, session_digest: secretDigest(req.sessionID) } });
       }
       res.redirect('/account');
     } catch (error) { next(error); }
@@ -193,6 +193,7 @@ export function createAuthRouter(pool) {
       finally { client.release(); }
       await regenerateSession(req);
       req.session.userId = userId;
+      await recordAudit(pool, req, 'login_success', { targetUserId: userId, details: { provider: 'email', session_digest: secretDigest(req.sessionID) } });
       res.json({ ok: true, user: { id: userId, email } });
     } catch (error) { next(error); }
   });
@@ -258,6 +259,26 @@ export function createAuthRouter(pool) {
       'SELECT e.id, e.event_type, e.created_at, e.user_agent, e.details, a.email AS actor_email, t.email AS target_email FROM auth_audit_events e LEFT JOIN users a ON a.id = e.actor_user_id LEFT JOIN users t ON t.id = e.target_user_id ORDER BY e.created_at DESC LIMIT 100'
     );
     res.json({ events: result.rows });
+  });
+
+
+  router.get('/sessions', async (req, res) => {
+    if (!req.session.userId) return res.status(401).json({ error: 'Sign in first.' });
+    const [active, history] = await Promise.all([
+      pool.query("SELECT sid, expire FROM user_sessions WHERE sess->>'userId' = $1 AND expire > NOW()", [req.session.userId]),
+      pool.query("SELECT event_type, created_at, user_agent, details->>'provider' AS provider, details->>'session_digest' AS session_digest FROM auth_audit_events WHERE target_user_id = $1 AND event_type IN ('login_success','login_failed_email_code') ORDER BY created_at DESC LIMIT 25", [req.session.userId])
+    ]);
+    const digests = new Set(active.rows.map(row => secretDigest(row.sid)));
+    const latestBySession = new Map();
+    for (const event of history.rows) if (event.event_type === 'login_success' && event.session_digest && digests.has(event.session_digest) && !latestBySession.has(event.session_digest)) latestBySession.set(event.session_digest, event);
+    const sessions = active.rows.map(row => { const event=latestBySession.get(secretDigest(row.sid)); return { current:row.sid===req.sessionID,lastSeenExpiresAt:row.expire,userAgent:event?.user_agent||'Unknown device',provider:event?.provider||'Unknown' }; }).sort((x,y)=>Number(y.current)-Number(x.current));
+    res.json({ sessions, history: history.rows });
+  });
+  router.post('/sessions/revoke-others', async (req, res) => {
+    if (!req.session.userId) return res.status(401).json({ error: 'Sign in first.' });
+    const result=await pool.query("DELETE FROM user_sessions WHERE sess->>'userId' = $1 AND sid <> $2",[req.session.userId,req.sessionID]);
+    await recordAudit(pool,req,'user_sessions_revoked',{targetUserId:req.session.userId,details:{revoked:result.rowCount}});
+    res.json({ok:true,revoked:result.rowCount});
   });
 
   router.get('/accounts', async (req, res) => {
