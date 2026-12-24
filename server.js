@@ -107,6 +107,7 @@ app.delete('/api/accounts/:provider', assertSameOrigin, requireCsrf);
 app.patch('/api/admin/users/:id/role', assertSameOrigin, requireCsrf);
 app.delete('/api/admin/users/:id/sessions', assertSameOrigin, requireCsrf);
 app.patch('/api/admin/users/:id/status', assertSameOrigin, requireCsrf);
+app.post('/api/sessions/revoke-others', assertSameOrigin, requireCsrf);
 app.use('/api', createAuthRouter(pool));
 app.use('/api', (_req, res) => res.status(404).json({ error: 'API endpoint not found.' }));
 app.use(express.static('public', { index: 'index.html', dotfiles: 'deny', etag: true, maxAge: process.env.NODE_ENV === 'production' ? '1h' : 0 }));
