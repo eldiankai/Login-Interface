@@ -16,7 +16,7 @@ export function createAuthRouter(pool) {
   router.get('/me', async (req, res) => {
     if (!req.session.userId) return res.json({ user: null });
     const result = await pool.query(
-      'SELECT id, email, email_verified_at, display_name, avatar_url, created_at, role FROM users WHERE id = $1',
+      'SELECT id, email, email_verified_at, display_name, avatar_url, created_at, role, suspended_at FROM users WHERE id = $1',
       [req.session.userId]
     );
     if (!result.rowCount) {
@@ -24,6 +24,7 @@ export function createAuthRouter(pool) {
       return res.json({ user: null });
     }
     const user = result.rows[0];
+    if (user.suspended_at) { req.session.destroy(() => {}); return res.status(403).json({ error: 'This account is suspended.' }); }
     if (user.email && adminEmails().includes(user.email.toLowerCase()) && user.role !== 'admin') {
       await pool.query("UPDATE users SET role = 'admin', updated_at = NOW() WHERE id = $1", [user.id]);
       user.role = 'admin';
@@ -113,6 +114,12 @@ export function createAuthRouter(pool) {
         );
       } else {
         userId = await upsertOAuthUser(pool, provider.name, profile);
+        const active = await pool.query('SELECT suspended_at FROM users WHERE id = $1', [userId]);
+        if (!active.rowCount || active.rows[0].suspended_at) {
+          await recordAudit(pool, req, 'login_blocked_suspended', { targetUserId: userId });
+          return res.status(403).send('This account is suspended.');
+        }
+        await recordAudit(pool, req, 'login_success', { targetUserId: userId, details: { provider: provider.name } });
         await regenerateSession(req);
         req.session.userId = userId;
       }
@@ -159,6 +166,7 @@ export function createAuthRouter(pool) {
         );
         if (!found.rowCount || found.rows[0].attempts >= 5 || !safeEqual(found.rows[0].code_hash, secretDigest(code))) {
           if (found.rowCount) await client.query('UPDATE email_codes SET attempts = attempts + 1 WHERE id = $1', [found.rows[0].id]);
+          await client.query('INSERT INTO auth_audit_events(event_type, email_digest, user_agent) VALUES($1, $2, $3)', ['login_failed_email_code', secretDigest(email), String(req.get('user-agent') || '').slice(0, 300)]);
           await client.query('COMMIT');
           return res.status(400).json({ error: 'That code is invalid or expired. Request a new one.' });
         }
@@ -172,7 +180,14 @@ export function createAuthRouter(pool) {
           );
           userId = created.rows[0].id;
         }
+        const active = await client.query('SELECT suspended_at FROM users WHERE id = $1', [userId]);
+        if (active.rowCount && active.rows[0].suspended_at) {
+          await client.query('INSERT INTO auth_audit_events(event_type, target_user_id, email_digest, user_agent) VALUES($1, $2, $3, $4)', ['login_blocked_suspended', userId, secretDigest(email), String(req.get('user-agent') || '').slice(0, 300)]);
+          await client.query('COMMIT');
+          return res.status(403).json({ error: 'This account is suspended.' });
+        }
         await client.query('DELETE FROM email_codes WHERE email = $1', [email]);
+        await client.query('INSERT INTO auth_audit_events(event_type, target_user_id, email_digest, user_agent) VALUES($1, $2, $3, $4)', ['login_success', userId, secretDigest(email), String(req.get('user-agent') || '').slice(0, 300)]);
         await client.query('COMMIT');
       } catch (error) { await client.query('ROLLBACK'); throw error; }
       finally { client.release(); }
@@ -186,7 +201,7 @@ export function createAuthRouter(pool) {
   router.get('/admin/users', async (req, res) => {
     if (!await requireAdmin(pool, req)) return res.status(403).json({ error: 'Administrator access required.' });
     const result = await pool.query(
-      'SELECT u.id, u.email, u.display_name, u.avatar_url, u.role, u.created_at, u.email_verified_at, (SELECT COUNT(*)::int FROM user_sessions s WHERE s.sess->>'userId' = u.id::text AND s.expire > NOW()) AS session_count FROM users u ORDER BY u.created_at DESC LIMIT 200'
+      'SELECT u.id, u.email, u.display_name, u.avatar_url, u.role, u.created_at, u.email_verified_at, u.suspended_at, (SELECT COUNT(*)::int FROM user_sessions s WHERE s.sess->>'userId' = u.id::text AND s.expire > NOW()) AS session_count FROM users u ORDER BY u.created_at DESC LIMIT 200'
     );
     res.json({ users: result.rows });
   });
@@ -202,6 +217,7 @@ export function createAuthRouter(pool) {
       return res.status(409).json({ error: 'Configured administrators cannot be demoted here.' });
     }
     await pool.query('UPDATE users SET role = $1, updated_at = NOW() WHERE id = $2', [role, req.params.id]);
+    await recordAudit(pool, req, 'admin_role_changed', { targetUserId: req.params.id, details: { role } });
     res.json({ ok: true });
   });
 
@@ -214,7 +230,34 @@ export function createAuthRouter(pool) {
     const result = keepCurrent
       ? await pool.query("DELETE FROM user_sessions WHERE sess->>'userId' = $1 AND sid <> $2", [req.params.id, req.sessionID])
       : await pool.query("DELETE FROM user_sessions WHERE sess->>'userId' = $1", [req.params.id]);
+    await recordAudit(pool, req, 'admin_sessions_revoked', { targetUserId: req.params.id, details: { revoked: result.rowCount } });
     res.json({ ok: true, revoked: result.rowCount });
+  });
+
+
+  router.patch('/admin/users/:id/status', async (req, res) => {
+    if (!await requireAdmin(pool, req)) return res.status(403).json({ error: 'Administrator access required.' });
+    const suspended = req.body?.suspended;
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 240) : '';
+    if (typeof suspended !== 'boolean') return res.status(400).json({ error: 'Suspended must be true or false.' });
+    if (req.params.id === req.session.userId && suspended) return res.status(409).json({ error: 'You cannot suspend your own account.' });
+    const target = await pool.query('SELECT id FROM users WHERE id = $1', [req.params.id]);
+    if (!target.rowCount) return res.status(404).json({ error: 'User not found.' });
+    await pool.query(
+      'UPDATE users SET suspended_at = $1, suspension_reason = $2, updated_at = NOW() WHERE id = $3',
+      [suspended ? new Date() : null, suspended ? (reason || 'Suspended by an administrator') : null, req.params.id]
+    );
+    if (suspended) await pool.query("DELETE FROM user_sessions WHERE sess->>'userId' = $1", [req.params.id]);
+    await recordAudit(pool, req, suspended ? 'admin_account_suspended' : 'admin_account_reactivated', { targetUserId: req.params.id, details: { reason: suspended ? (reason || 'Suspended by an administrator') : null } });
+    res.json({ ok: true, suspended });
+  });
+
+  router.get('/admin/audit', async (req, res) => {
+    if (!await requireAdmin(pool, req)) return res.status(403).json({ error: 'Administrator access required.' });
+    const result = await pool.query(
+      'SELECT e.id, e.event_type, e.created_at, e.user_agent, e.details, a.email AS actor_email, t.email AS target_email FROM auth_audit_events e LEFT JOIN users a ON a.id = e.actor_user_id LEFT JOIN users t ON t.id = e.target_user_id ORDER BY e.created_at DESC LIMIT 100'
+    );
+    res.json({ events: result.rows });
   });
 
   router.get('/accounts', async (req, res) => {
@@ -308,6 +351,13 @@ async function upsertOAuthUser(pool, provider, profile) {
     return userId;
   } catch (error) { await client.query('ROLLBACK'); throw error; }
   finally { client.release(); }
+}
+
+async function recordAudit(pool, req, eventType, options = {}) {
+  await pool.query(
+    'INSERT INTO auth_audit_events(event_type, actor_user_id, target_user_id, user_agent, details) VALUES($1, $2, $3, $4, $5)',
+    [eventType, req.session?.userId || null, options.targetUserId || null, String(req.get('user-agent') || '').slice(0, 300), JSON.stringify(options.details || {})]
+  );
 }
 
 function adminEmails() {

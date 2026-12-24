@@ -82,6 +82,23 @@ const emailLimiter = rateLimit({
   message: { error: 'Too many email requests. Please wait before trying again.' }
 });
 
+
+app.use(async (req, res, next) => {
+  if (!req.session?.userId) return next();
+  if (!req.path.startsWith('/api/') && req.path !== '/account' && req.path !== '/admin') return next();
+  try {
+    const result = await pool.query('SELECT suspended_at FROM users WHERE id = $1', [req.session.userId]);
+    if (!result.rowCount || result.rows[0].suspended_at) {
+      return req.session.destroy(() => {
+        res.clearCookie('login.sid', { path: '/', sameSite: 'lax', secure: process.env.NODE_ENV === 'production' });
+        if (req.path.startsWith('/api/')) return res.status(403).json({ error: 'This account is suspended or unavailable.' });
+        return res.redirect('/');
+      });
+    }
+    next();
+  } catch (error) { next(error); }
+});
+
 app.get('/health', (_req, res) => res.json({ status: 'ok' }));
 app.use('/api/auth', authLimiter);
 app.use('/api/email', authLimiter, assertSameOrigin, requireCsrf, emailLimiter);
@@ -89,6 +106,7 @@ app.use('/api/logout', assertSameOrigin, requireCsrf);
 app.delete('/api/accounts/:provider', assertSameOrigin, requireCsrf);
 app.patch('/api/admin/users/:id/role', assertSameOrigin, requireCsrf);
 app.delete('/api/admin/users/:id/sessions', assertSameOrigin, requireCsrf);
+app.patch('/api/admin/users/:id/status', assertSameOrigin, requireCsrf);
 app.use('/api', createAuthRouter(pool));
 app.use('/api', (_req, res) => res.status(404).json({ error: 'API endpoint not found.' }));
 app.use(express.static('public', { index: 'index.html', dotfiles: 'deny', etag: true, maxAge: process.env.NODE_ENV === 'production' ? '1h' : 0 }));

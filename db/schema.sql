@@ -33,3 +33,21 @@ CREATE INDEX IF NOT EXISTS email_codes_lookup_idx ON email_codes(email, created_
  
 ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'member';
 CREATE INDEX IF NOT EXISTS users_role_created_idx ON users(role, created_at DESC);
+
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS suspension_reason TEXT;
+
+CREATE TABLE IF NOT EXISTS auth_audit_events (
+  id BIGSERIAL PRIMARY KEY,
+  event_type TEXT NOT NULL,
+  actor_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  target_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+  email_digest TEXT,
+  user_agent TEXT,
+  details JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS auth_audit_events_created_idx ON auth_audit_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS auth_audit_events_target_idx ON auth_audit_events(target_user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS auth_audit_events_type_idx ON auth_audit_events(event_type, created_at DESC);
